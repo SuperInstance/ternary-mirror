@@ -1,11 +1,20 @@
 //! # ternary-mirror
 //!
 //! State mirroring for GPU cluster replication with ternary consistency.
+//! Everything is in memory in one process: keys, versions and checksums.
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Consistency { Consistent = 1, Lagging = 0, Diverged = -1 }
+pub enum Consistency {
+    Consistent = 1,
+    Lagging = 0,
+    Diverged = -1,
+}
 
 #[derive(Debug, Clone)]
 pub struct MirrorEntry {
@@ -22,43 +31,76 @@ pub struct MirrorNode {
 }
 
 impl MirrorNode {
-    pub fn new(id: &str) -> Self { Self { id: id.into(), entries: HashMap::new(), sync_lag: 0 } }
-
-    pub fn put(&mut self, key: Vec<u8>, version: u64, checksum: u64) {
-        self.entries.insert(key.clone(), MirrorEntry { key, version, checksum });
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            entries: HashMap::new(),
+            sync_lag: 0,
+        }
     }
 
-    pub fn get(&self, key: &[u8]) -> Option<&MirrorEntry> { self.entries.get(key) }
+    pub fn put(&mut self, key: Vec<u8>, version: u64, checksum: u64) {
+        self.entries.insert(
+            key.clone(),
+            MirrorEntry {
+                key,
+                version,
+                checksum,
+            },
+        );
+    }
 
-    pub fn entry_count(&self) -> usize { self.entries.len() }
+    pub fn get(&self, key: &[u8]) -> Option<&MirrorEntry> {
+        self.entries.get(key)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 pub struct MirrorManager {
     primary: MirrorNode,
     replicas: Vec<MirrorNode>,
     repair_count: u64,
+    version: u64,
 }
 
 impl MirrorManager {
     pub fn new(primary_id: &str) -> Self {
-        Self { primary: MirrorNode::new(primary_id), replicas: Vec::new(), repair_count: 0 }
+        Self {
+            primary: MirrorNode::new(primary_id),
+            replicas: Vec::new(),
+            repair_count: 0,
+            version: 0,
+        }
     }
 
-    pub fn add_replica(&mut self, id: &str) { self.replicas.push(MirrorNode::new(id)); }
+    pub fn add_replica(&mut self, id: &str) {
+        let mut replica = MirrorNode::new(id);
+        // It has missed every write so far.
+        replica.sync_lag = self.version;
+        self.replicas.push(replica);
+    }
 
+    /// Store a value and return its version, which only ever increases.
     pub fn write_primary(&mut self, key: Vec<u8>, data: &[u8]) -> u64 {
-        let version = self.primary.entry_count() as u64 + 1;
-        let checksum = simple_hash(data);
-        self.primary.put(key, version, checksum);
-        version
+        self.version = self.version.saturating_add(1);
+        self.primary.put(key, self.version, simple_hash(data));
+        for replica in &mut self.replicas {
+            replica.sync_lag = replica.sync_lag.saturating_add(1);
+        }
+        self.version
     }
 
-    /// Sync a replica: copy entries from primary that are newer.
+    /// Sync a replica: copy entries from primary that are newer. Returns 0 for
+    /// an index with no replica.
     pub fn sync_replica(&mut self, replica_idx: usize) -> usize {
+        let Some(replica) = self.replicas.get_mut(replica_idx) else {
+            return 0;
+        };
         let mut synced = 0;
-        let primary_entries: Vec<MirrorEntry> = self.primary.entries.values().cloned().collect();
-        for entry in &primary_entries {
-            let replica = &mut self.replicas[replica_idx];
+        for entry in self.primary.entries.values() {
             let needs_sync = match replica.get(&entry.key) {
                 None => true,
                 Some(r) => r.version < entry.version,
@@ -68,45 +110,68 @@ impl MirrorManager {
                 synced += 1;
             }
         }
-        if synced > 0 { self.replicas[replica_idx].sync_lag = 0; }
+        replica.sync_lag = 0;
         synced
     }
 
+    /// `Lagging` while the replica is missing writes, `Diverged` once more than
+    /// five writes have passed without a sync, or if it holds something the
+    /// primary never wrote. An index with no replica is `Diverged`.
     pub fn consistency(&self, replica_idx: usize) -> Consistency {
-        let replica = &self.replicas[replica_idx];
-        if replica.entry_count() != self.primary.entry_count() {
-            if replica.sync_lag > 5 { return Consistency::Diverged; }
-            return Consistency::Lagging;
+        let Some(replica) = self.replicas.get(replica_idx) else {
+            return Consistency::Diverged;
+        };
+        let known = |key: &Vec<u8>| self.primary.entries.contains_key(key);
+        if !replica.entries.keys().all(known) {
+            return Consistency::Diverged;
         }
+        let mut behind = false;
         for (key, primary_entry) in &self.primary.entries {
             match replica.get(key) {
-                None => return Consistency::Diverged,
-                Some(r) if r.checksum != primary_entry.checksum => return Consistency::Diverged,
-                Some(r) if r.version < primary_entry.version => return Consistency::Lagging,
+                None => behind = true,
+                Some(r) if r.version < primary_entry.version => behind = true,
+                Some(r)
+                    if r.version > primary_entry.version
+                        || r.checksum != primary_entry.checksum =>
+                {
+                    return Consistency::Diverged
+                }
                 _ => {}
             }
         }
-        Consistency::Consistent
-    }
-
-    /// Repair a diverged replica by force-copying all primary entries.
-    pub fn repair(&mut self, replica_idx: usize) -> usize {
-        let primary_entries: Vec<MirrorEntry> = self.primary.entries.values().cloned().collect();
-        let count = primary_entries.len();
-        for entry in &primary_entries {
-            self.replicas[replica_idx].put(entry.key.clone(), entry.version, entry.checksum);
+        match behind {
+            false => Consistency::Consistent,
+            true if replica.sync_lag > 5 => Consistency::Diverged,
+            true => Consistency::Lagging,
         }
-        self.repair_count += 1;
-        count
     }
 
-    pub fn replica_count(&self) -> usize { self.replicas.len() }
-    pub fn repairs(&self) -> u64 { self.repair_count }
+    /// Replace a replica's entries with the primary's. Returns the number
+    /// copied, or 0 for an index with no replica.
+    pub fn repair(&mut self, replica_idx: usize) -> usize {
+        let Some(replica) = self.replicas.get_mut(replica_idx) else {
+            return 0;
+        };
+        replica.entries = self.primary.entries.clone();
+        replica.sync_lag = 0;
+        self.repair_count += 1;
+        replica.entries.len()
+    }
+
+    pub fn replica_count(&self) -> usize {
+        self.replicas.len()
+    }
+    pub fn repairs(&self) -> u64 {
+        self.repair_count
+    }
 }
 
 fn simple_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 14695981039346656037;
-    for &b in data { h ^= b as u64; h = h.wrapping_mul(1099511628211); }
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
     h
 }
 
@@ -191,5 +256,65 @@ mod tests {
         mm.write_primary(b"k2".to_vec(), b"v2");
         let synced = mm.sync_replica(0);
         assert_eq!(synced, 1); // only k2 synced
+    }
+
+    #[test]
+    fn test_random_histories_match_the_definition() {
+        let mut s = 41u64;
+        let mut rnd = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        for _ in 0..300 {
+            let mut mm = MirrorManager::new("p");
+            mm.add_replica("r");
+            // The model: the last value written per key, on each side.
+            let mut primary = HashMap::new();
+            let mut replica = HashMap::new();
+            let mut unsynced = 0;
+            for step in 0..30u32 {
+                if rnd(4) == 0 {
+                    mm.sync_replica(0);
+                    replica = primary.clone();
+                    unsynced = 0;
+                } else {
+                    let key = vec![rnd(4) as u8];
+                    mm.write_primary(key.clone(), &step.to_le_bytes());
+                    primary.insert(key, step);
+                    unsynced += 1;
+                }
+                let want = if primary == replica {
+                    Consistency::Consistent
+                } else if unsynced > 5 {
+                    Consistency::Diverged
+                } else {
+                    Consistency::Lagging
+                };
+                assert_eq!(mm.consistency(0), want);
+            }
+            mm.sync_replica(0);
+            assert_eq!(mm.consistency(0), Consistency::Consistent);
+        }
+    }
+
+    #[test]
+    fn test_replica_added_late_has_missed_every_write() {
+        let mut mm = MirrorManager::new("p");
+        for i in 0..6u8 {
+            mm.write_primary(vec![i], b"v");
+        }
+        mm.add_replica("r");
+        assert_eq!(mm.consistency(0), Consistency::Diverged);
+    }
+
+    #[test]
+    fn test_unknown_replica_is_not_consistent() {
+        let mut mm = MirrorManager::new("p");
+        assert_eq!(mm.sync_replica(3), 0);
+        assert_eq!(mm.repair(3), 0);
+        assert_eq!(mm.repairs(), 0);
+        assert_eq!(mm.consistency(3), Consistency::Diverged);
     }
 }

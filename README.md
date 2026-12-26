@@ -20,14 +20,14 @@ This three-state distinction prevents **unnecessary repairs**: a lagging replica
 
 The system uses a **primary-replica** architecture:
 
-```
+```text
 Primary ───── write(k, v) ──► version++
            └── sync ───────► Replicas catch up
 ```
 
 Each key-value pair on a node is stored as:
 
-```
+```text
 MirrorEntry = {
     key: Vec<u8>,
     version: u64,       // monotonic version number
@@ -39,23 +39,21 @@ MirrorEntry = {
 
 Given primary entry P and replica entry R:
 
-```
-Consistency = {
-    Consistent (+1)   if R exists ∧ R.checksum == P.checksum ∧ R.version == P.version
-    Lagging (0)       if R missing ∧ sync_lag ≤ 5
-                     ∨ R exists ∧ R.version < P.version ∧ R.checksum == P.checksum
-    Diverged (−1)     if R missing ∧ sync_lag > 5
-                     ∨ R exists ∧ R.checksum ≠ P.checksum
-}
+```text
+Consistent (+1)   the replica holds exactly the primary's entries
+Lagging (0)       some entries are missing or older, sync_lag ≤ 5
+Diverged (−1)     missing or older entries and sync_lag > 5
+                  ∨ same version with another checksum
+                  ∨ a newer version or a key the primary does not have
 ```
 
-**Key insight**: checksum mismatch means data corruption (divergence), while version lag means the replica hasn't synced yet (lagging). These require different responses.
+**Key insight**: a mismatch at the same version means corruption (divergence), while an older version means the replica hasn't synced yet (lagging). These require different responses.
 
 ### Sync Protocol
 
 Incremental sync copies only entries where the replica is behind:
 
-```
+```text
 sync_replica(r):
     for each entry in primary:
         if replica[entry.key] is None OR replica.version < entry.version:
@@ -68,7 +66,7 @@ sync_replica(r):
 
 The crate uses Fowler-Noll-Vo 1a for checksum computation:
 
-```
+```text
 h = 14695981039346656037  (FNV offset basis, 64-bit)
 for each byte b in data:
     h = h XOR b
@@ -85,14 +83,14 @@ return h
 
 When a replica diverges, force-repair overwrites all entries:
 
-```
+```text
 repair(r):
     for each entry in primary:
         replica.put(entry.key, entry.version, entry.checksum)
     repair_count++
 ```
 
-This is O(N) where N = number of entries. The repair is conservative — it assumes all replica data may be corrupt.
+It also drops anything the primary does not have. This is O(N) where N = number of entries. The repair is conservative — it assumes all replica data may be corrupt.
 
 ### Complexity
 
@@ -108,7 +106,7 @@ Where E = number of entries, |data| = value size.
 
 ### Sync Lag Budget
 
-The `sync_lag` counter tracks how far behind a replica has fallen. When it exceeds 5 (configurable threshold), the replica is classified as Diverged instead of Lagging. This prevents a replica from silently drifting indefinitely — if it hasn't synced after 5 missed updates, something is wrong.
+The `sync_lag` counter counts primary writes since the replica's last sync. When it exceeds 5, the replica is classified as Diverged instead of Lagging. This prevents a replica from silently drifting indefinitely — if it hasn't synced after 5 missed updates, something is wrong.
 
 ## Quick Start
 
@@ -166,6 +164,8 @@ println!("Repaired {} entries on replica-2", repaired);
 
 ## Architecture Notes
 
+Nothing here talks over a network: the primary and replicas are maps in one process, and only checksums are stored.
+
 This crate implements the **γ (gamma) replication layer** of the γ + η = C framework:
 
 - **γ (gamma)**: State consistency management — ensuring replicas agree on cluster state. This crate provides γ-level mirror tracking with ternary consistency classification.
@@ -181,6 +181,20 @@ The ternary consistency states {+1, 0, −1} parallel the ternary lease states a
 - **Eventual Consistency**: Vogels, W., "Eventually Consistent," Communications of the ACM, 52(1), 40-44, 2009.
 - **Checksum-Based Detection**: Stonebraker, M., "The Case for Shared Nothing," IEEE Database Engineering Bulletin, 9(1), 1986.
 - **CRDTs for Replication**: Shapiro, M. et al., "A Comprehensive Study of Convergent and Commutative Replicated Data Types," INRIA RR-7506, 2011.
+
+## Install
+
+```toml
+[dependencies]
+ternary-mirror = "0.2"
+```
+
+The current release number is listed on crates.io (see crates.io).
+
+## Version history
+
+- **0.2.0** (see crates.io): Rewritten keys now get new versions, and replicas that stop syncing are reported.
+- **0.1.0** (see crates.io): first release.
 
 ## License
 
