@@ -77,7 +77,10 @@ impl MirrorManager {
     }
 
     pub fn add_replica(&mut self, id: &str) {
-        self.replicas.push(MirrorNode::new(id));
+        let mut replica = MirrorNode::new(id);
+        // It has missed every write so far.
+        replica.sync_lag = self.version;
+        self.replicas.push(replica);
     }
 
     /// Store a value and return its version, which only ever increases.
@@ -294,6 +297,16 @@ mod tests {
             mm.sync_replica(0);
             assert_eq!(mm.consistency(0), Consistency::Consistent);
         }
+    }
+
+    #[test]
+    fn test_replica_added_late_has_missed_every_write() {
+        let mut mm = MirrorManager::new("p");
+        for i in 0..6u8 {
+            mm.write_primary(vec![i], b"v");
+        }
+        mm.add_replica("r");
+        assert_eq!(mm.consistency(0), Consistency::Diverged);
     }
 
     #[test]
