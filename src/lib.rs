@@ -5,7 +5,11 @@
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Consistency { Consistent = 1, Lagging = 0, Diverged = -1 }
+pub enum Consistency {
+    Consistent = 1,
+    Lagging = 0,
+    Diverged = -1,
+}
 
 #[derive(Debug, Clone)]
 pub struct MirrorEntry {
@@ -22,15 +26,32 @@ pub struct MirrorNode {
 }
 
 impl MirrorNode {
-    pub fn new(id: &str) -> Self { Self { id: id.into(), entries: HashMap::new(), sync_lag: 0 } }
-
-    pub fn put(&mut self, key: Vec<u8>, version: u64, checksum: u64) {
-        self.entries.insert(key.clone(), MirrorEntry { key, version, checksum });
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            entries: HashMap::new(),
+            sync_lag: 0,
+        }
     }
 
-    pub fn get(&self, key: &[u8]) -> Option<&MirrorEntry> { self.entries.get(key) }
+    pub fn put(&mut self, key: Vec<u8>, version: u64, checksum: u64) {
+        self.entries.insert(
+            key.clone(),
+            MirrorEntry {
+                key,
+                version,
+                checksum,
+            },
+        );
+    }
 
-    pub fn entry_count(&self) -> usize { self.entries.len() }
+    pub fn get(&self, key: &[u8]) -> Option<&MirrorEntry> {
+        self.entries.get(key)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 pub struct MirrorManager {
@@ -41,10 +62,16 @@ pub struct MirrorManager {
 
 impl MirrorManager {
     pub fn new(primary_id: &str) -> Self {
-        Self { primary: MirrorNode::new(primary_id), replicas: Vec::new(), repair_count: 0 }
+        Self {
+            primary: MirrorNode::new(primary_id),
+            replicas: Vec::new(),
+            repair_count: 0,
+        }
     }
 
-    pub fn add_replica(&mut self, id: &str) { self.replicas.push(MirrorNode::new(id)); }
+    pub fn add_replica(&mut self, id: &str) {
+        self.replicas.push(MirrorNode::new(id));
+    }
 
     pub fn write_primary(&mut self, key: Vec<u8>, data: &[u8]) -> u64 {
         let version = self.primary.entry_count() as u64 + 1;
@@ -68,14 +95,18 @@ impl MirrorManager {
                 synced += 1;
             }
         }
-        if synced > 0 { self.replicas[replica_idx].sync_lag = 0; }
+        if synced > 0 {
+            self.replicas[replica_idx].sync_lag = 0;
+        }
         synced
     }
 
     pub fn consistency(&self, replica_idx: usize) -> Consistency {
         let replica = &self.replicas[replica_idx];
         if replica.entry_count() != self.primary.entry_count() {
-            if replica.sync_lag > 5 { return Consistency::Diverged; }
+            if replica.sync_lag > 5 {
+                return Consistency::Diverged;
+            }
             return Consistency::Lagging;
         }
         for (key, primary_entry) in &self.primary.entries {
@@ -100,13 +131,20 @@ impl MirrorManager {
         count
     }
 
-    pub fn replica_count(&self) -> usize { self.replicas.len() }
-    pub fn repairs(&self) -> u64 { self.repair_count }
+    pub fn replica_count(&self) -> usize {
+        self.replicas.len()
+    }
+    pub fn repairs(&self) -> u64 {
+        self.repair_count
+    }
 }
 
 fn simple_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 14695981039346656037;
-    for &b in data { h ^= b as u64; h = h.wrapping_mul(1099511628211); }
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
     h
 }
 
